@@ -197,6 +197,8 @@ exclude:
   - tmp
   - /docs # ignore Minimal Mistakes /docs
   - /test # ignore Minimal Mistakes /test
+  - AGENTS.md
+  - .agent
 keep_files:
   - .git
   - .svn

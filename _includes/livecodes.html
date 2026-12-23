@@ -1,0 +1,476 @@
+{% if page.livecodes %}
+<style>
+  .lc-actions {
+    margin: -0.6em 0 1.2em;
+  }
+  .lc-btn {
+    padding: 0.35em 0.9em;
+    font-size: 0.85rem;
+    cursor: pointer;
+    border: 1px solid #cbd5e1;
+    border-radius: 6px;
+    background: transparent;
+    color: inherit;
+  }
+  .lc-btn:hover:not(:disabled) {
+    background: rgba(148, 163, 184, 0.15);
+  }
+  .lc-btn:disabled {
+    opacity: 0.65;
+    cursor: wait;
+  }
+  .lc-actions[hidden],
+  .lc-runner[hidden],
+  .lc-editor-wrap[hidden],
+  .livecodes[hidden] {
+    display: none;
+  }
+  .lc-editor-wrap {
+    margin: 0 0 0.5em;
+    border: 1px solid #3f3f46;
+    border-radius: 6px;
+    overflow: hidden;
+    background: #1e1e1e;
+  }
+  .lc-editor {
+    display: block;
+    width: 100%;
+    min-height: 150px;
+    margin: 0;
+    padding: 0.85em 1em;
+    box-sizing: border-box;
+    border: 0;
+    border-radius: 0;
+    resize: vertical;
+    outline: none;
+    background: #1e1e1e;
+    color: #f4f4f5;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;
+    font-size: 0.85rem;
+    line-height: 1.5;
+    tab-size: 4;
+  }
+  .lc-runner {
+    margin: -0.5em 0 1.5em;
+    border: 1px solid #3f3f46;
+    border-radius: 6px;
+    overflow: hidden;
+    background: #111827;
+    color: #e5e7eb;
+    font-size: 0.85rem;
+  }
+  .lc-toolbar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.5em;
+    padding: 0.42em 0.75em;
+    background: #1f2937;
+    border-bottom: 1px solid #374151;
+  }
+  .lc-meta {
+    display: flex;
+    align-items: center;
+    gap: 0.55em;
+    min-width: 0;
+  }
+  .lc-lang {
+    padding: 0.1em 0.48em;
+    border-radius: 4px;
+    background: #374151;
+    color: #f3f4f6;
+    font-size: 0.72rem;
+    font-weight: 600;
+    text-transform: uppercase;
+  }
+  .lc-status {
+    color: #9ca3af;
+    font-size: 0.78rem;
+  }
+  .lc-toolbar-btns {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.35em;
+  }
+  .lc-tool-btn {
+    padding: 0.2em 0.6em;
+    font-size: 0.76rem;
+    line-height: 1.4;
+    cursor: pointer;
+    border: 1px solid #4b5563;
+    border-radius: 4px;
+    background: #374151;
+    color: #f3f4f6;
+  }
+  .lc-tool-btn:hover:not(:disabled) {
+    background: #4b5563;
+  }
+  .lc-tool-btn--run {
+    border-color: #2563eb;
+    background: #2563eb;
+    color: #fff;
+  }
+  .lc-tool-btn--run:hover:not(:disabled) {
+    background: #1d4ed8;
+  }
+  .lc-tool-btn:disabled {
+    opacity: 0.55;
+    cursor: wait;
+  }
+  .lc-console-body {
+    max-height: 260px;
+    min-height: 54px;
+    overflow: auto;
+    padding: 0.6em 0.85em;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;
+    font-size: 0.82rem;
+    line-height: 1.5;
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+  .lc-console-empty {
+    color: #9ca3af;
+    font-style: italic;
+  }
+  .lc-log {
+    margin: 0;
+    padding: 0.12em 0;
+    color: #e5e7eb;
+  }
+  .lc-log--warn {
+    color: #fbbf24;
+  }
+  .lc-log--error {
+    color: #f87171;
+  }
+  .lc-log--info {
+    color: #60a5fa;
+  }
+</style>
+<script type="module">
+  const sdkUrl = "{{ '/assets/js/livecodes/livecodes.js' | relative_url }}";
+  const appUrl = "{{ page.livecodes_app_url | default: site.livecodes.app_url | default: 'https://livecodes.io' }}";
+  const langMap = {
+    js: 'javascript',
+    ts: 'typescript',
+    py: 'python',
+    python3: 'python',
+    sh: 'bash',
+    shell: 'bash',
+    c: 'cpp',
+    cpp: 'cpp',
+  };
+
+  let sdkPromise = null;
+  const loadSdk = () => {
+    if (!sdkPromise) {
+      sdkPromise = import(sdkUrl);
+    }
+    return sdkPromise;
+  };
+
+  // 整篇文章共享 1 个 headless 运行时实例，所有执行经由串行队列避免竞态与多 JVM 开销
+  let sharedPlaygroundPromise = null;
+  let activeConsoleHandler = null;
+  let runtimeQueue = Promise.resolve();
+  let isPrewarming = false;
+  let prewarmFinished = false;
+  let isExecuting = false;
+  const detectedLangs = new Set();
+
+  const enqueue = (task) => {
+    const next = runtimeQueue.then(task, task);
+    runtimeQueue = next.catch(() => {});
+    return next;
+  };
+
+  const getSharedPlayground = () => {
+    if (!sharedPlaygroundPromise) {
+      sharedPlaygroundPromise = (async () => {
+        const { createPlayground } = await loadSdk();
+        const instance = await createPlayground({
+          appUrl,
+          headless: true,
+          config: {
+            autoupdate: false,
+            activeEditor: 'script',
+            script: {
+              language: 'javascript',
+              content: '',
+            },
+          },
+        });
+        await instance.load();
+        instance.watch('console', ({ method, args }) => {
+          if (activeConsoleHandler) {
+            activeConsoleHandler(method, args);
+          }
+        });
+        return instance;
+      })().catch((err) => {
+        sharedPlaygroundPromise = null;
+        throw err;
+      });
+    }
+    return sharedPlaygroundPromise;
+  };
+
+  const prewarmRuntime = () => {
+    if (isExecuting || isPrewarming || prewarmFinished) return;
+    isPrewarming = true;
+    enqueue(async () => {
+      try {
+        // 仅预热 SDK 与 headless App 容器，不提前跑假 Java 类以免并发抢拉 unpkg jar 导致 exit code 2
+        await getSharedPlayground();
+      } catch (err) {
+        console.debug('[livecodes] prewarm skipped:', err);
+      } finally {
+        isPrewarming = false;
+        prewarmFinished = true;
+      }
+    });
+  };
+
+  const formatArg = (arg) => {
+    if (typeof arg === 'string') return arg;
+    if (arg === null || arg === undefined) return String(arg);
+    if (typeof arg === 'object') {
+      try {
+        return JSON.stringify(arg, null, 2);
+      } catch {
+        return String(arg);
+      }
+    }
+    return String(arg);
+  };
+
+  const blocks = [...document.querySelectorAll('.livecodes')];
+
+  blocks.forEach((block) => {
+    const codeEl = block.querySelector('.rouge-code code') || block.querySelector('code');
+    if (!codeEl) return;
+
+    const initialCode = codeEl.textContent.trim();
+    const langClass = [...block.classList].find((c) => c.startsWith('language-'));
+    const rawLang = langClass ? langClass.replace('language-', '') : 'javascript';
+    const lang = langMap[rawLang] || rawLang;
+    detectedLangs.add(lang);
+
+    const actions = document.createElement('div');
+    actions.className = 'lc-actions';
+
+    const openBtn = document.createElement('button');
+    openBtn.className = 'lc-btn';
+    openBtn.type = 'button';
+    openBtn.textContent = `▶ 运行代码 (${lang})`;
+    actions.appendChild(openBtn);
+
+    // 仅在点击「编辑」时显示 textarea，平时直接复用原 Markdown Rouge 高亮代码块（零重复展示）
+    const editorWrap = document.createElement('div');
+    editorWrap.className = 'lc-editor-wrap';
+    editorWrap.hidden = true;
+
+    const editor = document.createElement('textarea');
+    editor.className = 'lc-editor';
+    editor.spellcheck = false;
+    editor.value = initialCode;
+    const lineCount = initialCode.split('\n').length;
+    editor.rows = Math.min(Math.max(lineCount + 1, 6), 24);
+    editorWrap.appendChild(editor);
+
+    editor.addEventListener('keydown', (e) => {
+      if (e.key === 'Tab') {
+        e.preventDefault();
+        const start = editor.selectionStart;
+        const end = editor.selectionEnd;
+        editor.value = `${editor.value.slice(0, start)}    ${editor.value.slice(end)}`;
+        editor.selectionStart = editor.selectionEnd = start + 4;
+      }
+    });
+
+    const runner = document.createElement('div');
+    runner.className = 'lc-runner';
+    runner.hidden = true;
+
+    const toolbar = document.createElement('div');
+    toolbar.className = 'lc-toolbar';
+
+    const meta = document.createElement('div');
+    meta.className = 'lc-meta';
+    const langBadge = document.createElement('span');
+    langBadge.className = 'lc-lang';
+    langBadge.textContent = lang;
+    const statusEl = document.createElement('span');
+    statusEl.className = 'lc-status';
+    statusEl.textContent = 'Console';
+    meta.append(langBadge, statusEl);
+
+    const toolbarBtns = document.createElement('div');
+    toolbarBtns.className = 'lc-toolbar-btns';
+
+    const runBtn = document.createElement('button');
+    runBtn.type = 'button';
+    runBtn.className = 'lc-tool-btn lc-tool-btn--run';
+    runBtn.textContent = '▶ 运行';
+
+    const editBtn = document.createElement('button');
+    editBtn.type = 'button';
+    editBtn.className = 'lc-tool-btn';
+    editBtn.textContent = '编辑';
+
+    const clearBtn = document.createElement('button');
+    clearBtn.type = 'button';
+    clearBtn.className = 'lc-tool-btn';
+    clearBtn.textContent = '清空';
+
+    const resetBtn = document.createElement('button');
+    resetBtn.type = 'button';
+    resetBtn.className = 'lc-tool-btn';
+    resetBtn.textContent = '重置';
+
+    const collapseBtn = document.createElement('button');
+    collapseBtn.type = 'button';
+    collapseBtn.className = 'lc-tool-btn';
+    collapseBtn.textContent = '收起';
+
+    toolbarBtns.append(runBtn, editBtn, clearBtn, resetBtn, collapseBtn);
+    toolbar.append(meta, toolbarBtns);
+
+    const consoleBody = document.createElement('div');
+    consoleBody.className = 'lc-console-body';
+
+    runner.append(toolbar, consoleBody);
+
+    block.insertAdjacentElement('afterend', runner);
+    block.insertAdjacentElement('afterend', editorWrap);
+    block.insertAdjacentElement('afterend', actions);
+
+    let editing = false;
+
+    const showPlaceholder = (text) => {
+      consoleBody.textContent = '';
+      const placeholder = document.createElement('div');
+      placeholder.className = 'lc-console-empty';
+      placeholder.textContent = text;
+      consoleBody.appendChild(placeholder);
+    };
+
+    const appendLog = (method, args = []) => {
+      if (method === 'clear') {
+        showPlaceholder('控制台已清空');
+        return;
+      }
+      const emptyEl = consoleBody.querySelector('.lc-console-empty');
+      if (emptyEl) emptyEl.remove();
+
+      const line = document.createElement('div');
+      const level = ['warn', 'error', 'info'].includes(method) ? ` lc-log--${method}` : '';
+      line.className = `lc-log${level}`;
+      line.textContent = args.map(formatArg).join(' ');
+      consoleBody.appendChild(line);
+      consoleBody.scrollTop = consoleBody.scrollHeight;
+    };
+
+    const setBusy = (busy, statusText) => {
+      runBtn.disabled = busy;
+      statusEl.textContent = statusText;
+    };
+
+    const setEditing = (nextEditing) => {
+      editing = nextEditing;
+      block.hidden = nextEditing;
+      editorWrap.hidden = !nextEditing;
+      editBtn.textContent = nextEditing ? '预览高亮' : '编辑';
+    };
+
+    const runCode = async () => {
+      if (isExecuting) {
+        statusEl.textContent = '另一个代码块正在运行，请稍候';
+        return;
+      }
+      isExecuting = true;
+      const source = editing || editor.value !== initialCode ? editor.value : initialCode;
+      try {
+        if (isPrewarming) {
+          setBusy(true, '正在等待后台预热完成...');
+          showPlaceholder('正在完成运行环境初始化...');
+        } else if (!sharedPlaygroundPromise) {
+          setBusy(true, '正在加载运行环境...');
+          showPlaceholder(
+            lang === 'java'
+              ? '正在加载 Java 运行环境（首次需从 unpkg 下载 DoppioJVM，约 10s+，后续走缓存秒开）...'
+              : '正在加载运行环境...'
+          );
+        } else {
+          setBusy(true, '正在运行...');
+          showPlaceholder('等待输出...');
+        }
+
+        await enqueue(async () => {
+          activeConsoleHandler = appendLog;
+          const instance = await getSharedPlayground();
+          setBusy(true, '正在运行...');
+          showPlaceholder('等待输出...');
+          await instance.setConfig({
+            autoupdate: false,
+            activeEditor: 'script',
+            script: {
+              language: lang,
+              content: source,
+            },
+          });
+          await instance.run();
+        });
+        setBusy(false, '已执行');
+      } catch (err) {
+        setBusy(false, '执行失败');
+        appendLog('error', [err?.message || String(err)]);
+        console.error('[livecodes] run failed:', err);
+      } finally {
+        isExecuting = false;
+      }
+    };
+
+    openBtn.addEventListener('click', () => {
+      actions.hidden = true;
+      runner.hidden = false;
+      runCode();
+    });
+
+    runBtn.addEventListener('click', runCode);
+
+    editBtn.addEventListener('click', () => {
+      setEditing(!editing);
+    });
+
+    clearBtn.addEventListener('click', () => {
+      showPlaceholder('控制台已清空');
+    });
+
+    resetBtn.addEventListener('click', () => {
+      editor.value = initialCode;
+      if (editing) setEditing(false);
+      statusEl.textContent = '已重置代码';
+    });
+
+    collapseBtn.addEventListener('click', () => {
+      runner.hidden = true;
+      editorWrap.hidden = true;
+      block.hidden = false;
+      actions.hidden = false;
+      editing = false;
+      editBtn.textContent = '编辑';
+    });
+  });
+
+  // 页面空闲时预热运行时（跳过省流模式）
+  const saveData = navigator.connection && navigator.connection.saveData;
+  if (detectedLangs.size > 0 && !saveData) {
+    const schedule = window.requestIdleCallback
+      ? (fn) => window.requestIdleCallback(fn, { timeout: 2500 })
+      : (fn) => setTimeout(fn, 1500);
+    window.addEventListener('load', () => schedule(prewarmRuntime), { once: true });
+  }
+</script>
+{% endif %}
