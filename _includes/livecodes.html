@@ -170,7 +170,6 @@
     return sdkPromise;
   };
 
-  // 整篇文章共享 1 个 headless 运行时实例，所有执行经由串行队列避免竞态与多 JVM 开销
   let sharedPlaygroundPromise = null;
   let activeConsoleHandler = null;
   let runtimeQueue = Promise.resolve();
@@ -179,19 +178,20 @@
   let isExecuting = false;
   const detectedLangs = new Set();
 
-  const enqueue = (task) => {
+  const enqueueRuntimeTask = (task) => {
     const next = runtimeQueue.then(task, task);
     runtimeQueue = next.catch(() => {});
     return next;
   };
 
-  const getSharedPlayground = () => {
+  const getSharedHeadlessPlayground = () => {
     if (!sharedPlaygroundPromise) {
       sharedPlaygroundPromise = (async () => {
         const { createPlayground } = await loadSdk();
         const instance = await createPlayground({
           appUrl,
           headless: true,
+          loading: 'eager',
           config: {
             autoupdate: false,
             activeEditor: 'script',
@@ -216,13 +216,12 @@
     return sharedPlaygroundPromise;
   };
 
-  const prewarmRuntime = () => {
+  const prewarmPlaygroundOnly = () => {
     if (isExecuting || isPrewarming || prewarmFinished) return;
     isPrewarming = true;
-    enqueue(async () => {
+    enqueueRuntimeTask(async () => {
       try {
-        // 仅预热 SDK 与 headless App 容器，不提前跑假 Java 类以免并发抢拉 unpkg jar 导致 exit code 2
-        await getSharedPlayground();
+        await getSharedHeadlessPlayground();
       } catch (err) {
         console.debug('[livecodes] prewarm skipped:', err);
       } finally {
@@ -245,14 +244,14 @@
     return String(arg);
   };
 
-  const blocks = [...document.querySelectorAll('.livecodes')];
+  const highlightedBlocks = document.querySelectorAll('.livecodes');
 
-  blocks.forEach((block) => {
-    const codeEl = block.querySelector('.rouge-code code') || block.querySelector('code');
+  highlightedBlocks.forEach((highlightedBlock) => {
+    const codeEl = highlightedBlock.querySelector('.rouge-code code') || highlightedBlock.querySelector('code');
     if (!codeEl) return;
 
     const initialCode = codeEl.textContent.trim();
-    const langClass = [...block.classList].find((c) => c.startsWith('language-'));
+    const langClass = [...highlightedBlock.classList].find((c) => c.startsWith('language-'));
     const rawLang = langClass ? langClass.replace('language-', '') : 'javascript';
     const lang = langMap[rawLang] || rawLang;
     detectedLangs.add(lang);
@@ -266,7 +265,6 @@
     openBtn.textContent = `▶ 运行代码 (${lang})`;
     actions.appendChild(openBtn);
 
-    // 仅在点击「编辑」时显示 textarea，平时直接复用原 Markdown Rouge 高亮代码块（零重复展示）
     const editorWrap = document.createElement('div');
     editorWrap.className = 'lc-editor-wrap';
     editorWrap.hidden = true;
@@ -342,9 +340,7 @@
 
     runner.append(toolbar, consoleBody);
 
-    block.insertAdjacentElement('afterend', runner);
-    block.insertAdjacentElement('afterend', editorWrap);
-    block.insertAdjacentElement('afterend', actions);
+    highlightedBlock.after(actions, editorWrap, runner);
 
     let editing = false;
 
@@ -379,7 +375,7 @@
 
     const setEditing = (nextEditing) => {
       editing = nextEditing;
-      block.hidden = nextEditing;
+      highlightedBlock.hidden = nextEditing;
       editorWrap.hidden = !nextEditing;
       editBtn.textContent = nextEditing ? '预览高亮' : '编辑';
     };
@@ -407,9 +403,9 @@
           showPlaceholder('等待输出...');
         }
 
-        await enqueue(async () => {
+        await enqueueRuntimeTask(async () => {
           activeConsoleHandler = appendLog;
-          const instance = await getSharedPlayground();
+          const instance = await getSharedHeadlessPlayground();
           setBusy(true, '正在运行...');
           showPlaceholder('等待输出...');
           await instance.setConfig({
@@ -456,21 +452,17 @@
 
     collapseBtn.addEventListener('click', () => {
       runner.hidden = true;
-      editorWrap.hidden = true;
-      block.hidden = false;
+      setEditing(false);
       actions.hidden = false;
-      editing = false;
-      editBtn.textContent = '编辑';
     });
   });
 
-  // 页面空闲时预热运行时（跳过省流模式）
-  const saveData = navigator.connection && navigator.connection.saveData;
-  if (detectedLangs.size > 0 && !saveData) {
-    const schedule = window.requestIdleCallback
+  const dataSaverEnabled = navigator.connection?.saveData;
+  if (detectedLangs.size > 0 && !dataSaverEnabled) {
+    const scheduleWhenIdle = window.requestIdleCallback
       ? (fn) => window.requestIdleCallback(fn, { timeout: 2500 })
       : (fn) => setTimeout(fn, 1500);
-    window.addEventListener('load', () => schedule(prewarmRuntime), { once: true });
+    window.addEventListener('load', () => scheduleWhenIdle(prewarmPlaygroundOnly), { once: true });
   }
 </script>
 {% endif %}
